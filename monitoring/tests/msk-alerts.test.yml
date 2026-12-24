@@ -1,0 +1,60 @@
+# MSK 告警规则的单元测试。跑法：
+#   sed -e 's|__NAME__|demo|g' -e 's|__TOPIC_PREFIX__|ga4-|g' -e 's|__INGRESS_BYTES__|25000000|g' monitoring/msk-alerts.yml.tpl > /tmp/gw-rules/msk-rules.yml
+#   cp monitoring/tests/msk-alerts.test.yml /tmp/gw-rules/
+#   docker run --rm -v /tmp/gw-rules:/t -w /t --entrypoint promtool prom/prometheus test rules msk-alerts.test.yml
+rule_files: [msk-rules.yml]
+evaluation_interval: 30s
+tests:
+  # 重启单台 broker：指标断 1 分钟、有 3 个写入请求失败 —— 都不该告警
+  - interval: 30s
+    input_series:
+      - series: 'up{cluster="demo",job="msk-demo",exporter="kafka",instance="broker-1"}'
+        values: '1 1 0 0 1x30'
+      - series: 'kafka_server_BrokerTopicMetrics_Count{cluster="demo",name="FailedProduceRequestsPerSec",topic="",instance="broker-2"}'
+        values: '0 0 3x32'
+    alert_rule_test:
+      - {eval_time: 6m, alertname: MskBrokerDown, exp_alerts: []}
+      - {eval_time: 6m, alertname: MskFailedProduceRequests, exp_alerts: []}
+
+  # broker 一直没回来；写入请求持续被拒绝；bad topic 有数据；写入流量超过提醒线
+  - interval: 30s
+    input_series:
+      - series: 'up{cluster="demo",job="msk-demo",exporter="kafka",instance="broker-1"}'
+        values: '1 1 0x30'
+      - series: 'kafka_server_BrokerTopicMetrics_Count{cluster="demo",name="FailedProduceRequestsPerSec",topic="",instance="broker-2"}'
+        values: '0+150x32'
+      - series: 'kafka_server_BrokerTopicMetrics_Count{cluster="demo",name="MessagesInPerSec",topic="ga4-bad",instance="broker-2"}'
+        values: '0+60x32'
+      - series: 'kafka_server_BrokerTopicMetrics_Count{cluster="demo",name="MessagesInPerSec",topic="ga4-events",instance="broker-2"}'
+        values: '0+600000x32'
+      - series: 'kafka_server_BrokerTopicMetrics_Count{cluster="demo",name="BytesInPerSec",topic="",instance="broker-3"}'
+        values: '0+900000000x32'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: MskBrokerDown
+        exp_alerts:
+          - exp_labels: {service: event-gateway, cluster: demo, severity: warning, job: msk-demo, exporter: kafka, instance: broker-1}
+            exp_annotations:
+              summary: "demo：broker-1 的指标已经 3 分钟抓不到"
+              action: "重启单台 broker 时指标只断 1 分钟左右，不会触发这条。响了说明这台 broker 一直没回来：看 MSK 控制台和 AWS 健康事件"
+      - eval_time: 5m
+        alertname: MskFailedProduceRequests
+        exp_alerts:
+          - exp_labels: {service: event-gateway, cluster: demo, severity: warning, instance: broker-2}
+            exp_annotations:
+              summary: "demo：broker-2 在拒绝写入请求，每秒 5 个"
+              action: "看 Vector 日志里的报错（topic 不存在、消息太大、权限）"
+      - eval_time: 5m
+        alertname: MskBadTopicReceiving
+        exp_alerts:
+          - exp_labels: {service: event-gateway, cluster: demo, severity: warning}
+            exp_annotations:
+              summary: "demo：解析不了的请求体在进 bad topic，每秒 2 条"
+              action: "网关对这类请求回 200，手机端不会重发，这些数据等于丢了。消费 ga4-bad 看内容，多半是某个客户端版本的上报格式有问题"
+      - eval_time: 12m    # 指标刚出现的头几分钟 rate([5m]) 偏低，所以比 5 分钟晚
+        alertname: MskBrokerIngressHigh
+        exp_alerts:
+          - exp_labels: {service: event-gateway, cluster: demo, severity: warning, instance: broker-3}
+            exp_annotations:
+              summary: "demo：broker-3 的写入流量 28.61MiB/秒，接近写入配额"
+              action: "换 zstd 压缩（写入字节数约为 lz4 的 36%），或换更大的 broker 规格"

@@ -1,0 +1,531 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Event gateway - CloudWatch alarms, metric filters and notification topics
+
+# Two severities, two SNS topics:
+#   urgent  - data is not getting in, or is about to stop getting in. Someone should look now.
+#   notice  - worth knowing within working hours (short blips, capacity trends, expiring certificate).
+# Alarm names are <Name>-urgent-... / <Name>-notice-... so they sort and filter by severity.
+
+Parameters:
+  Name: {Type: String}
+  LogGroupName: {Type: String, Description: "Gateway log group (/ecs/<Name>)"}
+  LoadBalancerFullName: {Type: String, Description: "net/<name>/<id>, from the gateway stack"}
+  TargetGroupFullName: {Type: String, Description: "targetgroup/<name>/<id>, from the gateway stack"}
+  CertificateArn: {Type: String, Default: ""}
+  TopicPrefix: {Type: String, Default: ga4-}
+  MinTasks: {Type: Number, Default: 3}
+  MaxTasks: {Type: Number, Default: 12}
+  AlarmEmail: {Type: String, Default: "", Description: "Optional. Subscribed to both topics; the address must confirm the subscription"}
+  Error5xxPerMinute: {Type: Number, Default: 100, Description: "5xx responses per minute that count as a problem"}
+  BrokerIngressAlarmBytesPerSec: {Type: Number, Default: 25000000, Description: "Per-broker ingress that counts as close to the quota (default = 80% of express.m8g.xlarge)"}
+  NoDataAlarm: {Type: String, Default: "true", AllowedValues: ["true", "false"], Description: "Alarm when no new data reaches the events topic"}
+
+Conditions:
+  HasCertificate: !Not [!Equals [!Ref CertificateArn, ""]]
+  HasEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+  WithNoDataAlarm: !Equals [!Ref NoDataAlarm, "true"]
+
+Resources:
+  UrgentTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${Name}-alarm-urgent"
+
+  NoticeTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${Name}-alarm-notice"
+
+  UrgentTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref UrgentTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AlarmsAndEvents
+            Effect: Allow
+            Principal: {Service: [cloudwatch.amazonaws.com, events.amazonaws.com]}
+            Action: sns:Publish
+            Resource: !Ref UrgentTopic
+            Condition:
+              StringEquals: {"aws:SourceAccount": !Ref "AWS::AccountId"}
+
+  NoticeTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref NoticeTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AlarmsAndEvents
+            Effect: Allow
+            Principal: {Service: [cloudwatch.amazonaws.com, events.amazonaws.com]}
+            Action: sns:Publish
+            Resource: !Ref NoticeTopic
+            Condition:
+              StringEquals: {"aws:SourceAccount": !Ref "AWS::AccountId"}
+
+  UrgentEmail:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties: {TopicArn: !Ref UrgentTopic, Protocol: email, Endpoint: !Ref AlarmEmail}
+
+  NoticeEmail:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties: {TopicArn: !Ref NoticeTopic, Protocol: email, Endpoint: !Ref AlarmEmail}
+
+  # ---- nginx only logs failed requests, one line each: "gw <time> <status> <seconds> <bytes>"
+  Http5xxFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref LogGroupName
+      FilterPattern: "[tag=gw, time, status=5*, seconds, bytes]"
+      MetricTransformations:
+        - {MetricNamespace: !Sub "EventGateway/${Name}", MetricName: Http5xx, MetricValue: "1", DefaultValue: 0, Unit: Count}
+
+  Http4xxFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref LogGroupName
+      FilterPattern: "[tag=gw, time, status=4*, seconds, bytes]"
+      MetricTransformations:
+        - {MetricNamespace: !Sub "EventGateway/${Name}", MetricName: Http4xx, MetricValue: "1", DefaultValue: 0, Unit: Count}
+
+  # ---- urgent ---------------------------------------------------------------------------------
+
+  Gateway5xxSustained:
+    Type: AWS::CloudWatch::Alarm
+    DependsOn: Http5xxFilter
+    Properties:
+      AlarmName: !Sub "${Name}-urgent-gateway-5xx-sustained"
+      AlarmDescription: "网关连续 3 分钟都在回 503。多半是 MSK 写不进去；数据留在手机端等重发。先看 MSK 集群状态和 broker 指标，再看 /ecs 日志组里 vector 的报错。"
+      Namespace: !Sub "EventGateway/${Name}"
+      MetricName: Http5xx
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref Error5xxPerMinute
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref UrgentTopic]
+      OKActions: [!Ref UrgentTopic]
+
+  RunningTasksLow:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Name}-urgent-gateway-running-tasks-low"
+      # 用 ECS 的运行任务数而不是 NLB 的健康目标数：实测 NLB 这个指标晚 4–5 分钟才到，ECS 的只晚 1 分钟左右。
+      AlarmDescription: "在运行的网关任务少于最小任务数，已持续 3 分钟。看 ECS 服务事件：任务起不来（镜像、密钥、子网 IP、Fargate 配额）还是启动后马上退出（看任务的停止原因和 vector 日志）。"
+      Namespace: ECS/ContainerInsights
+      MetricName: RunningTaskCount
+      Dimensions:
+        - {Name: ClusterName, Value: !Ref Name}
+        - {Name: ServiceName, Value: gateway}
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref MinTasks
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref UrgentTopic]
+      OKActions: [!Ref UrgentTopic]
+
+  NoDataIn:
+    Type: AWS::CloudWatch::Alarm
+    Condition: WithNoDataAlarm
+    Properties:
+      AlarmName: !Sub "${Name}-urgent-kafka-no-data-in"
+      # MSK 的 BytesInPerSec 是滑动平均：数据停了以后它不会立刻归零，而是每分钟降到上一分钟的 37%。
+      # 所以不看它“低于多少”，而看它是不是在按“完全没有新数据”的速度下降：(本分钟 - 上分钟) / 本分钟 ≈ -1.72。
+      # 这样不用按流量大小调阈值。已经降到 0 时直接算作无数据。
+      # 不要用 FILL(…, 0) 补缺：MSK 指标晚 1–2 分钟才到，最新一分钟会被补成 0，告警就看错了。
+      AlarmDescription: "事件 topic 连续 3 分钟没有新数据写入。可能是手机端连不上入口（域名、证书、NLB），也可能是网关写不进 MSK。和 5xx 告警一起看：5xx 也在响是 MSK 的问题，5xx 没响是入口之前的问题。"
+      Metrics:
+        - {Id: decay, Expression: "IF(total > 0, DIFF(total) / total, -9)", Label: "change of events topic ingress relative to its current value (about -1.7 = no new data)"}
+        - {Id: total, Expression: "SUM([b1, b2, b3])", Label: events topic bytes in per second, ReturnData: false}
+        - Id: b1
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/Kafka, MetricName: BytesInPerSec, Dimensions: [{Name: Cluster Name, Value: !Ref Name}, {Name: Broker ID, Value: "1"}, {Name: Topic, Value: !Sub "${TopicPrefix}events"}]}
+            Period: 60
+            Stat: Average
+        - Id: b2
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/Kafka, MetricName: BytesInPerSec, Dimensions: [{Name: Cluster Name, Value: !Ref Name}, {Name: Broker ID, Value: "2"}, {Name: Topic, Value: !Sub "${TopicPrefix}events"}]}
+            Period: 60
+            Stat: Average
+        - Id: b3
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/Kafka, MetricName: BytesInPerSec, Dimensions: [{Name: Cluster Name, Value: !Ref Name}, {Name: Broker ID, Value: "3"}, {Name: Topic, Value: !Sub "${TopicPrefix}events"}]}
+            Period: 60
+            Stat: Average
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: -1.5
+      ComparisonOperator: LessThanOrEqualToThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref UrgentTopic]
+      OKActions: [!Ref UrgentTopic]
+
+  GatewayCpuHigh:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Name}-urgent-gateway-cpu-high"
+      AlarmDescription: "网关任务平均 CPU 连续 5 分钟高于 85%。自动伸缩的目标远低于这个值，说明扩容没跟上或者已经到上限。再涨延迟会变差并开始回 503。调高 MAX_TASKS 或 MIN_TASKS 后重新部署 gateway。"
+      Namespace: AWS/ECS
+      MetricName: CPUUtilization
+      Dimensions:
+        - {Name: ClusterName, Value: !Ref Name}
+        - {Name: ServiceName, Value: gateway}
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 5
+      Threshold: 85
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref UrgentTopic]
+      OKActions: [!Ref UrgentTopic]
+
+  NoActiveController:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Name}-urgent-msk-no-active-controller"
+      AlarmDescription: "MSK 集群连续 5 分钟没有活动的控制器（或者集群指标整体消失）。集群这时无法切换分区 leader，broker 一出问题写入就会失败。看 MSK 集群状态和 AWS Health 通知，必要时联系 AWS 支持。"
+      Namespace: AWS/Kafka
+      MetricName: ActiveControllerCount
+      Dimensions:
+        - {Name: Cluster Name, Value: !Ref Name}
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 5
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref UrgentTopic]
+      OKActions: [!Ref UrgentTopic]
+
+  # ---- notice ---------------------------------------------------------------------------------
+
+  Gateway5xxBurst:
+    Type: AWS::CloudWatch::Alarm
+    DependsOn: Http5xxFilter
+    Properties:
+      AlarmName: !Sub "${Name}-notice-gateway-5xx-burst"
+      AlarmDescription: "某一分钟里 503 超过阈值。短时间出现属于预期（MSK 更新 broker、分区切换时会有几秒），手机端重发即可。持续 3 分钟会升级成 urgent 告警。"
+      Namespace: !Sub "EventGateway/${Name}"
+      MetricName: Http5xx
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: !Ref Error5xxPerMinute
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref NoticeTopic]
+
+  GatewayTaskLost:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Name}-notice-gateway-task-lost"
+      AlarmDescription: "有一分钟内 NLB 后面健康的网关任务少于最小任务数：有任务退出了，ECS 正在补。偶尔一次不用处理；反复出现要看任务的停止原因（内存不够被杀、健康检查不过、Fargate 回收）。这个指标晚 4–5 分钟才到，所以只做提醒。"
+      Namespace: AWS/NetworkELB
+      MetricName: HealthyHostCount
+      Dimensions:
+        - {Name: LoadBalancer, Value: !Ref LoadBalancerFullName}
+        - {Name: TargetGroup, Value: !Ref TargetGroupFullName}
+      # NLB 每分钟给出这一分钟内的最小值和最大值。用最小值：任务被换掉的那一刻也算数。
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: !Ref MinTasks
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref NoticeTopic]
+
+  UnhealthyTargets:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Name}-notice-gateway-unhealthy-targets"
+      AlarmDescription: "有网关任务连续 5 分钟健康检查不过。任务总数可能还够，但有任务一直起不来或反复重启。看 ECS 服务事件和任务的停止原因。"
+      Namespace: AWS/NetworkELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - {Name: LoadBalancer, Value: !Ref LoadBalancerFullName}
+        - {Name: TargetGroup, Value: !Ref TargetGroupFullName}
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 5
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref NoticeTopic]
+
+  GatewayMemoryHigh:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Name}-notice-gateway-memory-high"
+      AlarmDescription: "网关任务平均内存连续 5 分钟高于 80%。正常只用几百 MB；涨到这个程度通常是 MSK 变慢、事件积在 Vector 的内存缓冲里。"
+      Namespace: AWS/ECS
+      MetricName: MemoryUtilization
+      Dimensions:
+        - {Name: ClusterName, Value: !Ref Name}
+        - {Name: ServiceName, Value: gateway}
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 5
+      Threshold: 80
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref NoticeTopic]
+
+  AtMaxTasks:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Name}-notice-gateway-at-max-tasks"
+      AlarmDescription: "网关任务数已经在上限 MAX_TASKS 停了 10 分钟，再涨流量就没有余量了。评估是否调高 MAX_TASKS（同时确认 Fargate 配额和子网 IP 够用）。"
+      Namespace: ECS/ContainerInsights
+      MetricName: DesiredTaskCount
+      Dimensions:
+        - {Name: ClusterName, Value: !Ref Name}
+        - {Name: ServiceName, Value: gateway}
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 10
+      DatapointsToAlarm: 10
+      Threshold: !Ref MaxTasks
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref NoticeTopic]
+
+  BrokerIngressHigh:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Name}-notice-msk-broker-ingress-high"
+      AlarmDescription: "有一台 broker 的写入流量连续 5 分钟接近配额。超过配额会被限流，网关延迟变大并回 503。把压缩换成 zstd，或换更大的 broker 规格。"
+      Metrics:
+        - {Id: busiest, Expression: "MAX([b1, b2, b3])", Label: busiest broker bytes in per second}
+        - Id: b1
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/Kafka, MetricName: BytesInPerSec, Dimensions: [{Name: Cluster Name, Value: !Ref Name}, {Name: Broker ID, Value: "1"}]}
+            Period: 60
+            Stat: Average
+        - Id: b2
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/Kafka, MetricName: BytesInPerSec, Dimensions: [{Name: Cluster Name, Value: !Ref Name}, {Name: Broker ID, Value: "2"}]}
+            Period: 60
+            Stat: Average
+        - Id: b3
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/Kafka, MetricName: BytesInPerSec, Dimensions: [{Name: Cluster Name, Value: !Ref Name}, {Name: Broker ID, Value: "3"}]}
+            Period: 60
+            Stat: Average
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 5
+      Threshold: !Ref BrokerIngressAlarmBytesPerSec
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref NoticeTopic]
+
+  BrokerCpuHigh:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Name}-notice-msk-broker-cpu-high"
+      AlarmDescription: "有一台 broker 的 CPU（用户态 + 内核态）连续 10 分钟高于 60%。压测里 15 万条/秒时最高 27%，到 60% 说明负载远超预期，考虑换更大的规格。"
+      Metrics:
+        - {Id: busiest, Expression: "MAX([u1 + s1, u2 + s2, u3 + s3])", Label: busiest broker cpu percent}
+        - Id: u1
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/Kafka, MetricName: CpuUser, Dimensions: [{Name: Cluster Name, Value: !Ref Name}, {Name: Broker ID, Value: "1"}]}
+            Period: 60
+            Stat: Average
+        - Id: s1
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/Kafka, MetricName: CpuSystem, Dimensions: [{Name: Cluster Name, Value: !Ref Name}, {Name: Broker ID, Value: "1"}]}
+            Period: 60
+            Stat: Average
+        - Id: u2
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/Kafka, MetricName: CpuUser, Dimensions: [{Name: Cluster Name, Value: !Ref Name}, {Name: Broker ID, Value: "2"}]}
+            Period: 60
+            Stat: Average
+        - Id: s2
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/Kafka, MetricName: CpuSystem, Dimensions: [{Name: Cluster Name, Value: !Ref Name}, {Name: Broker ID, Value: "2"}]}
+            Period: 60
+            Stat: Average
+        - Id: u3
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/Kafka, MetricName: CpuUser, Dimensions: [{Name: Cluster Name, Value: !Ref Name}, {Name: Broker ID, Value: "3"}]}
+            Period: 60
+            Stat: Average
+        - Id: s3
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/Kafka, MetricName: CpuSystem, Dimensions: [{Name: Cluster Name, Value: !Ref Name}, {Name: Broker ID, Value: "3"}]}
+            Period: 60
+            Stat: Average
+      EvaluationPeriods: 10
+      DatapointsToAlarm: 10
+      Threshold: 60
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref NoticeTopic]
+
+  BrokerWithoutLeaders:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Name}-notice-msk-broker-without-leaders"
+      AlarmDescription: "有一台 broker 连续 5 分钟不承担任何分区（或者它的指标消失了），说明这台 broker 下线的时间超过了一次正常更新（约 2 分钟）。另外两台会接管，网关一般无感，但这段时间集群少了一台的余量。看 MSK 集群的操作记录。"
+      Metrics:
+        # 这里要补 0：broker 下线时它的 LeaderCount 先是没有数据（实测 3 分钟），然后才是 0。
+        # 补 0 落在告警这一侧，最新一分钟被补成 0 不会让告警漏掉，只会让它早一两分钟响。
+        - {Id: fewest, Expression: "MIN([FILL(l1, 0), FILL(l2, 0), FILL(l3, 0)])", Label: fewest partition leaders on a broker}
+        - Id: l1
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/Kafka, MetricName: LeaderCount, Dimensions: [{Name: Cluster Name, Value: !Ref Name}, {Name: Broker ID, Value: "1"}]}
+            Period: 60
+            Stat: Average
+        - Id: l2
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/Kafka, MetricName: LeaderCount, Dimensions: [{Name: Cluster Name, Value: !Ref Name}, {Name: Broker ID, Value: "2"}]}
+            Period: 60
+            Stat: Average
+        - Id: l3
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/Kafka, MetricName: LeaderCount, Dimensions: [{Name: Cluster Name, Value: !Ref Name}, {Name: Broker ID, Value: "3"}]}
+            Period: 60
+            Stat: Average
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 5
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref NoticeTopic]
+
+  ProduceThrottled:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Name}-notice-msk-produce-throttled"
+      AlarmDescription: "MSK 连续 3 分钟在对写入限流（写入流量超过了 broker 的配额）。网关延迟会变大，严重时回 503。把压缩换成 zstd，或换更大的 broker 规格。"
+      Metrics:
+        - {Id: queued, Expression: "MAX([q1, q2, q3])", Label: throttled produce requests}
+        - Id: q1
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/Kafka, MetricName: ProduceThrottleQueueSize, Dimensions: [{Name: Cluster Name, Value: !Ref Name}, {Name: Broker ID, Value: "1"}]}
+            Period: 60
+            Stat: Average
+        - Id: q2
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/Kafka, MetricName: ProduceThrottleQueueSize, Dimensions: [{Name: Cluster Name, Value: !Ref Name}, {Name: Broker ID, Value: "2"}]}
+            Period: 60
+            Stat: Average
+        - Id: q3
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/Kafka, MetricName: ProduceThrottleQueueSize, Dimensions: [{Name: Cluster Name, Value: !Ref Name}, {Name: Broker ID, Value: "3"}]}
+            Period: 60
+            Stat: Average
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref NoticeTopic]
+
+  BadTopicReceiving:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Name}-notice-bad-topic-receiving"
+      AlarmDescription: "解析不了的请求体连续 3 分钟都在进 bad topic。网关对这类请求回 200，手机端不会重发，所以这些数据实际上丢了。多半是某个客户端版本的上报格式有问题，消费 bad topic 看内容。"
+      # 这个指标是滑动平均，停了以后只会越来越小、不会回到 0，所以阈值用 1 字节/秒而不是 0。
+      # bad topic 只在收到过数据的 broker 上才有指标，SUM([…]) 会跳过还不存在的那几条。
+      Metrics:
+        - {Id: total, Expression: "SUM([b1, b2, b3])", Label: bad topic bytes in per second}
+        - Id: b1
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/Kafka, MetricName: BytesInPerSec, Dimensions: [{Name: Cluster Name, Value: !Ref Name}, {Name: Broker ID, Value: "1"}, {Name: Topic, Value: !Sub "${TopicPrefix}bad"}]}
+            Period: 60
+            Stat: Average
+        - Id: b2
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/Kafka, MetricName: BytesInPerSec, Dimensions: [{Name: Cluster Name, Value: !Ref Name}, {Name: Broker ID, Value: "2"}, {Name: Topic, Value: !Sub "${TopicPrefix}bad"}]}
+            Period: 60
+            Stat: Average
+        - Id: b3
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/Kafka, MetricName: BytesInPerSec, Dimensions: [{Name: Cluster Name, Value: !Ref Name}, {Name: Broker ID, Value: "3"}, {Name: Topic, Value: !Sub "${TopicPrefix}bad"}]}
+            Period: 60
+            Stat: Average
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref NoticeTopic]
+
+  CertificateExpiring:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasCertificate
+    Properties:
+      AlarmName: !Sub "${Name}-notice-certificate-expiring"
+      AlarmDescription: "NLB 上的证书 30 天内到期。导入的证书不会自动续期，到期后手机端全部连不上。换新证书后重新部署 gateway。"
+      Namespace: AWS/CertificateManager
+      MetricName: DaysToExpiry
+      Dimensions:
+        - {Name: CertificateArn, Value: !Ref CertificateArn}
+      Statistic: Minimum
+      Period: 86400
+      EvaluationPeriods: 1
+      Threshold: 30
+      ComparisonOperator: LessThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref NoticeTopic]
+
+  # ---- ECS 发布失败、任务起不来：这些没有指标，只有事件
+  ServiceEventsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${Name}-gateway-service-events"
+      Description: Gateway deployment failures and ECS service warnings
+      EventPattern:
+        source: [aws.ecs]
+        resources: [!Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/${Name}/gateway"]
+        detail-type: [ECS Deployment State Change, ECS Service Action]
+        detail:
+          eventType: [WARN, ERROR]
+      Targets:
+        - Id: notice
+          Arn: !Ref NoticeTopic
+          InputTransformer:
+            InputPathsMap: {name: "$.detail.eventName", type: "$.detail.eventType", time: "$.time"}
+            InputTemplate: !Sub '"[${Name}] 网关 ECS 服务事件 <type>: <name>，时间 <time>。在 ECS 控制台看 gateway 服务的事件和部署记录。"'
+
+Outputs:
+  UrgentTopicArn: {Value: !Ref UrgentTopic}
+  NoticeTopicArn: {Value: !Ref NoticeTopic}
+  MetricNamespace: {Value: !Sub "EventGateway/${Name}"}

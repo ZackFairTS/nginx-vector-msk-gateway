@@ -11,6 +11,10 @@ Parameters:
   Partitions: {Type: Number, Default: 24}
   RetentionMs: {Type: String, Default: "259200000", Description: "Topic retention in milliseconds (default 3 days)"}
   ScramUsername: {Type: String, Default: gateway}
+  OpenMonitoring: {Type: String, Default: "false", AllowedValues: ["true", "false"], Description: "Expose broker metrics in Prometheus format on ports 11001 (JMX) and 11002 (node)"}
+
+Conditions:
+  WithOpenMonitoring: !Equals [!Ref OpenMonitoring, "true"]
 
 Resources:
   BrokerSecurityGroup:
@@ -63,6 +67,10 @@ Resources:
           Scram: {Enabled: true}    # the gateway uses SCRAM, port 9096
       EncryptionInfo:
         EncryptionInTransit: {ClientBroker: TLS, InCluster: true}
+      OpenMonitoring:
+        Prometheus:
+          JmxExporter: {EnabledInBroker: !If [WithOpenMonitoring, true, false]}
+          NodeExporter: {EnabledInBroker: !If [WithOpenMonitoring, true, false]}
 
   ScramAssociation:
     Type: AWS::MSK::BatchScramSecret

@@ -1,0 +1,148 @@
+# 告警规则的单元测试：用造出来的指标检查每条规则在该响的时候响、不该响的时候不响。改了规则后跑一遍：
+#   mkdir -p /tmp/gw-rules
+#   sed -e 's|__NAME__|demo|g' -e 's|__MIN_TASKS__|3|g' monitoring/gateway-alerts.yml.tpl > /tmp/gw-rules/rules.yml
+#   cp monitoring/tests/gateway-alerts.test.yml /tmp/gw-rules/
+#   docker run --rm -v /tmp/gw-rules:/t -w /t --entrypoint promtool prom/prometheus test rules gateway-alerts.test.yml
+rule_files: [rules.yml]
+evaluation_interval: 30s
+tests:
+  # 全部任务抓不到
+  - interval: 30s
+    input_series:
+      - series: 'up{cluster="demo",job="gateway-demo",instance="a"}'
+        values: '1 1 0x20'
+      - series: 'up{cluster="demo",job="gateway-demo",instance="b"}'
+        values: '1 1 0x20'
+      - series: 'up{cluster="demo",job="gateway-demo",instance="c"}'
+        values: '1 1 0x20'
+    alert_rule_test:
+      - {eval_time: 1m30s, alertname: GatewayNoTaskScraped, exp_alerts: []}
+      - eval_time: 2m30s
+        alertname: GatewayNoTaskScraped
+        exp_alerts:
+          - exp_labels: {service: event-gateway, cluster: demo, severity: critical}
+            exp_annotations:
+              summary: "demo：抓不到任何网关任务"
+              action: "./deploy.sh status 看任务数和 NLB 目标健康；任务正常就查 Prometheus 的 Targets 页（发现权限、安全组 9598）"
+      - eval_time: 5m
+        alertname: GatewayTasksBelowMin    # 一个都抓不到时按 0 个算，同样要响
+        exp_alerts:
+          - exp_labels: {service: event-gateway, cluster: demo, severity: critical}
+            exp_annotations:
+              summary: "demo：能抓到的网关任务只有 0 个，少于最小任务数 3"
+              action: "看 ECS 服务事件：任务起不来（镜像、密钥、子网 IP、Fargate 配额）还是起来就退出（任务停止原因、Vector 日志）"
+      - eval_time: 5m
+        alertname: GatewayTaskNotResponding
+        exp_alerts:
+          - exp_labels: {service: event-gateway, cluster: demo, severity: warning, job: gateway-demo, instance: a}
+            exp_annotations: {summary: "demo：任务 a 在运行，但指标抓不到（Vector 可能卡住了）", action: "看这个任务的 Vector 日志；确认卡住就在 ECS 里停掉它，ECS 会补一个新的"}
+          - exp_labels: {service: event-gateway, cluster: demo, severity: warning, job: gateway-demo, instance: b}
+            exp_annotations: {summary: "demo：任务 b 在运行，但指标抓不到（Vector 可能卡住了）", action: "看这个任务的 Vector 日志；确认卡住就在 ECS 里停掉它，ECS 会补一个新的"}
+          - exp_labels: {service: event-gateway, cluster: demo, severity: warning, job: gateway-demo, instance: c}
+            exp_annotations: {summary: "demo：任务 c 在运行，但指标抓不到（Vector 可能卡住了）", action: "看这个任务的 Vector 日志；确认卡住就在 ECS 里停掉它，ECS 会补一个新的"}
+
+  # 10% 的请求失败；只剩 2 个任务
+  - interval: 30s
+    input_series:
+      - series: 'up{cluster="demo",job="gateway-demo",instance="a"}'
+        values: '1x20'
+      - series: 'up{cluster="demo",job="gateway-demo",instance="b"}'
+        values: '1x20'
+      - series: 'vector_http_server_responses_sent_total{cluster="demo",component_kind="source",instance="a",status="200"}'
+        values: '0+2700x20'
+      - series: 'vector_http_server_responses_sent_total{cluster="demo",component_kind="source",instance="a",status="400"}'
+        values: '0+300x20'
+      - series: 'vector_http_server_requests_received_total{cluster="demo",component_kind="source",instance="a"}'
+        values: '0+3000x20'
+    alert_rule_test:
+      - {eval_time: 1m30s, alertname: GatewayRequestsFailing, exp_alerts: []}
+      - eval_time: 3m30s
+        alertname: GatewayRequestsFailing
+        exp_alerts:
+          - exp_labels: {service: event-gateway, cluster: demo, severity: critical}
+            exp_annotations:
+              summary: "demo：10% 的请求没有成功，手机端正在收 503，数据留在手机上等重发"
+              action: "看大盘的“写 Kafka 出错”：在涨就是网关写不进 MSK，查 MSK 状态和 Vector 日志（CloudWatch Logs /ecs/demo）"
+      - {eval_time: 2m30s, alertname: GatewayTasksBelowMin, exp_alerts: []}
+      - eval_time: 4m
+        alertname: GatewayTasksBelowMin
+        exp_alerts:
+          - exp_labels: {service: event-gateway, cluster: demo, severity: critical}
+            exp_annotations:
+              summary: "demo：能抓到的网关任务只有 2 个，少于最小任务数 3"
+              action: "看 ECS 服务事件：任务起不来（镜像、密钥、子网 IP、Fargate 配额）还是起来就退出（任务停止原因、Vector 日志）"
+      - {eval_time: 8m, alertname: GatewayNoTraffic, exp_alerts: []}
+      - {eval_time: 8m, alertname: GatewayNoTaskScraped, exp_alerts: []}
+
+  # 任务都在，但请求停了
+  - interval: 30s
+    input_series:
+      - series: 'up{cluster="demo",job="gateway-demo",instance="a"}'
+        values: '1x30'
+      - series: 'vector_http_server_requests_received_total{cluster="demo",component_kind="source",instance="a"}'
+        values: '0+3000x4 12000x26'
+      - series: 'vector_http_server_requests_received_total{cluster="demo",component_kind="sink",component_id="prom",instance="a"}'
+        values: '0+2x30'
+    alert_rule_test:
+      - {eval_time: 4m, alertname: GatewayNoTraffic, exp_alerts: []}
+      - eval_time: 8m
+        alertname: GatewayNoTraffic
+        exp_alerts:
+          - exp_labels: {service: event-gateway, cluster: demo, severity: critical}
+            exp_annotations:
+              summary: "demo：网关任务在运行，但 3 分钟没有收到任何请求"
+              action: "从外面发一个请求试（./deploy.sh smoke）；看域名解析、证书是否过期、NLB 目标健康"
+
+  # 延迟高、缓冲快满、负载不均
+  - interval: 30s
+    input_series:
+      - series: 'up{cluster="demo",job="gateway-demo",instance="a"}'
+        values: '1x40'
+      - series: 'up{cluster="demo",job="gateway-demo",instance="b"}'
+        values: '1x40'
+      - series: 'up{cluster="demo",job="gateway-demo",instance="c"}'
+        values: '1x40'
+      - series: 'vector_http_server_handler_duration_seconds_bucket{cluster="demo",component_kind="source",instance="a",status="200",le="0.5"}'
+        values: '0+900x40'
+      - series: 'vector_http_server_handler_duration_seconds_bucket{cluster="demo",component_kind="source",instance="a",status="200",le="2.5"}'
+        values: '0+1000x40'
+      - series: 'vector_http_server_handler_duration_seconds_bucket{cluster="demo",component_kind="source",instance="a",status="200",le="+Inf"}'
+        values: '0+1000x40'
+      - series: 'vector_buffer_size_events{cluster="demo",instance="a",component_id="kafka"}'
+        values: '45000x40'
+      - series: 'vector_buffer_max_size_events{cluster="demo",instance="a",component_id="kafka"}'
+        values: '50000x40'
+      - series: 'vector_buffer_size_events{cluster="demo",instance="b",component_id="kafka"}'
+        values: '100x40'
+      - series: 'vector_buffer_max_size_events{cluster="demo",instance="b",component_id="kafka"}'
+        values: '50000x40'
+      - series: 'vector_http_server_requests_received_total{cluster="demo",component_kind="source",instance="a"}'
+        values: '0+9000x40'
+      - series: 'vector_http_server_requests_received_total{cluster="demo",component_kind="source",instance="b"}'
+        values: '0+1500x40'
+      - series: 'vector_http_server_requests_received_total{cluster="demo",component_kind="source",instance="c"}'
+        values: '0+1500x40'
+    alert_rule_test:
+      - {eval_time: 4m, alertname: GatewayLatencyHigh, exp_alerts: []}
+      - eval_time: 12m
+        alertname: GatewayLatencyHigh
+        exp_alerts:
+          - exp_labels: {service: event-gateway, cluster: demo, severity: warning}
+            exp_annotations:
+              summary: "demo：成功请求的 P99 耗时 2.3s"
+              action: "看大盘上是所有任务都慢（MSK 慢或被限流）还是个别任务慢（负载不均、任务规格不够）"
+      - eval_time: 3m
+        alertname: GatewaySendBufferFilling
+        exp_alerts:
+          - exp_labels: {service: event-gateway, cluster: demo, severity: warning, instance: a}
+            exp_annotations:
+              summary: "demo：任务 a 的发送缓冲用了 90%"
+              action: "看 MSK 是否限流或有 broker 下线；流量超过了当前任务数能扛的量就扩容"
+      - {eval_time: 9m, alertname: GatewayLoadUneven, exp_alerts: []}
+      - eval_time: 16m
+        alertname: GatewayLoadUneven
+        exp_alerts:
+          - exp_labels: {service: event-gateway, cluster: demo, severity: warning}
+            exp_annotations:
+              summary: "demo：任务之间负载不均，最忙的任务每秒 300 个请求"
+              action: "上游是服务端转发时让它定期重连；手机直连一般不会出现"

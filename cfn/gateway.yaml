@@ -17,7 +17,7 @@ Parameters:
   BrokerSecurityGroupId: {Type: "AWS::EC2::SecurityGroup::Id"}
   TopicPrefix: {Type: String, Default: ga4-}
   KeyField: {Type: String, Default: user_pseudo_id, Description: "Event field used as the Kafka message key"}
-  Compression: {Type: String, Default: lz4, AllowedValues: [lz4, zstd]}
+  Compression: {Type: String, Default: zstd, AllowedValues: [zstd, lz4]}
   TaskCpu: {Type: Number, Default: 4096, Description: "The bundled Vector config is tuned for 4 vCPU tasks"}
   TaskMemory: {Type: Number, Default: 8192}
   MinTasks: {Type: Number, Default: 3}
@@ -149,7 +149,8 @@ Resources:
           Ulimits: [{Name: nofile, SoftLimit: 1048576, HardLimit: 1048576}]
           LogConfiguration:
             LogDriver: awslogs
-            Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref "AWS::Region", awslogs-stream-prefix: nginx}
+            # non-blocking: if CloudWatch Logs is slow or throttling, drop log lines instead of stalling the container
+            Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref "AWS::Region", awslogs-stream-prefix: nginx, mode: non-blocking, max-buffer-size: 25m}
         - Name: vector
           Image: !Ref VectorImage
           Essential: true
@@ -167,7 +168,8 @@ Resources:
             - {Name: GW_PASS, ValueFrom: !Sub "${ScramSecretArn}:password::"}
           LogConfiguration:
             LogDriver: awslogs
-            Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref "AWS::Region", awslogs-stream-prefix: vector}
+            # non-blocking: if CloudWatch Logs is slow or throttling, drop log lines instead of stalling the container
+            Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref "AWS::Region", awslogs-stream-prefix: vector, mode: non-blocking, max-buffer-size: 25m}
 
   # DesiredCount is left out on purpose: a stack update must not reset the task count that auto scaling
   # has reached. On first deployment the service starts with 1 task and Application Auto Scaling raises
@@ -223,3 +225,6 @@ Outputs:
   NlbDnsName: {Value: !GetAtt LoadBalancer.DNSName}
   EcsCluster: {Value: !Ref EcsCluster}
   LogGroup: {Value: !Ref LogGroup}
+  GatewaySecurityGroupId: {Value: !Ref GatewaySecurityGroup}
+  LoadBalancerFullName: {Value: !GetAtt LoadBalancer.LoadBalancerFullName}
+  TargetGroupFullName: {Value: !GetAtt TargetGroup.TargetGroupFullName}

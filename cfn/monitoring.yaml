@@ -1,0 +1,45 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Event gateway - let an existing Prometheus server scrape the gateway tasks (and the MSK brokers)
+
+# 只管网络放行。Prometheus 找任务用的只读权限、抓取配置、告警规则、Grafana 大盘
+# 由 ./deploy.sh monitoring 生成到 .work/<NAME>/monitoring/ 下。
+
+Metadata:
+  cfn-lint:
+    config:
+      ignore_checks: [W1030]   # PromSourceSecurityGroupId is only referenced when it is not empty
+
+Parameters:
+  PromSourceCidr: {Type: String, Default: "", Description: "CIDR of the Prometheus server, e.g. 10.0.0.10/32 (use this or PromSourceSecurityGroupId)"}
+  PromSourceSecurityGroupId: {Type: String, Default: "", Description: "Security group of the Prometheus server (use this or PromSourceCidr)"}
+  GatewaySecurityGroupId: {Type: "AWS::EC2::SecurityGroup::Id"}
+  BrokerSecurityGroupId: {Type: "AWS::EC2::SecurityGroup::Id"}
+  OpenMonitoring: {Type: String, Default: "false", AllowedValues: ["true", "false"], Description: "true when the MSK cluster was created with MSK_OPEN_MONITORING=true"}
+
+Conditions:
+  FromCidr: !Not [!Equals [!Ref PromSourceCidr, ""]]
+  WithBrokers: !Equals [!Ref OpenMonitoring, "true"]
+
+Resources:
+  GatewayMetricsIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref GatewaySecurityGroupId
+      IpProtocol: tcp
+      FromPort: 9598
+      ToPort: 9598
+      CidrIp: !If [FromCidr, !Ref PromSourceCidr, !Ref "AWS::NoValue"]
+      SourceSecurityGroupId: !If [FromCidr, !Ref "AWS::NoValue", !Ref PromSourceSecurityGroupId]
+      Description: prometheus to vector metrics
+
+  BrokerMetricsIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: WithBrokers
+    Properties:
+      GroupId: !Ref BrokerSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 11001
+      ToPort: 11002
+      CidrIp: !If [FromCidr, !Ref PromSourceCidr, !Ref "AWS::NoValue"]
+      SourceSecurityGroupId: !If [FromCidr, !Ref "AWS::NoValue", !Ref PromSourceSecurityGroupId]
+      Description: prometheus to MSK open monitoring (11001 JMX, 11002 node)
