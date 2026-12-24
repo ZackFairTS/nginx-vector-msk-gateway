@@ -1,0 +1,144 @@
+# 埋点网关：nginx 在前，Vector 收 HTTP、写 MSK。模式 = 内存缓冲 + 端到端确认：
+#   事件只在内存里，MSK（acks=all）确认后才回 200；网关磁盘上不落事件数据。
+#   回了 200 的事件一定在 MSK 里；没回 200 的由客户端重发（下游需要去重）。
+# 4 条并行的“入口 + 拆分”链路（nginx 在 8081-8084 之间轮询）。只有 1 条链路时，
+#   4 vCPU 的任务在 1.2 万条/秒以上延迟会突然变差；链路数应等于任务的 vCPU 数。
+# 环境变量: GW_BROKERS GW_USER GW_PASS GW_COMPRESSION(lz4|zstd) GW_TOPIC_PREFIX GW_KEY_FIELD
+data_dir: /var/lib/vector
+
+sources:
+  app1:
+    type: http_server
+    address: "127.0.0.1:8081"
+    path: /track
+    decoding:
+      codec: bytes
+  app2:
+    type: http_server
+    address: "127.0.0.1:8082"
+    path: /track
+    decoding:
+      codec: bytes
+  app3:
+    type: http_server
+    address: "127.0.0.1:8083"
+    path: /track
+    decoding:
+      codec: bytes
+  app4:
+    type: http_server
+    address: "127.0.0.1:8084"
+    path: /track
+    decoding:
+      codec: bytes
+  internal:
+    type: internal_metrics
+    scrape_interval_secs: 5
+
+transforms:
+  split1:
+    type: remap
+    inputs: [app1]
+    drop_on_error: true
+    source: |
+      iso = format_timestamp!(now(), "%Y-%m-%dT%H:%M:%S%.3fZ")
+      raw = string!(.message)
+      parsed, err = parse_json(raw)
+      if err != null || !is_array(parsed) || length!(parsed) == 0 {
+        . = {"dest": "bad", "key": "bad", "message": raw}
+      } else {
+        . = map_values(array!(parsed)) -> |item| {
+          e = object(item) ?? {}
+          e.received_at = iso
+          {"dest": "events", "key": to_string(e.${GW_KEY_FIELD}) ?? "", "message": encode_json(e)}
+        }
+      }
+  split2:
+    type: remap
+    inputs: [app2]
+    drop_on_error: true
+    source: |
+      iso = format_timestamp!(now(), "%Y-%m-%dT%H:%M:%S%.3fZ")
+      raw = string!(.message)
+      parsed, err = parse_json(raw)
+      if err != null || !is_array(parsed) || length!(parsed) == 0 {
+        . = {"dest": "bad", "key": "bad", "message": raw}
+      } else {
+        . = map_values(array!(parsed)) -> |item| {
+          e = object(item) ?? {}
+          e.received_at = iso
+          {"dest": "events", "key": to_string(e.${GW_KEY_FIELD}) ?? "", "message": encode_json(e)}
+        }
+      }
+  split3:
+    type: remap
+    inputs: [app3]
+    drop_on_error: true
+    source: |
+      iso = format_timestamp!(now(), "%Y-%m-%dT%H:%M:%S%.3fZ")
+      raw = string!(.message)
+      parsed, err = parse_json(raw)
+      if err != null || !is_array(parsed) || length!(parsed) == 0 {
+        . = {"dest": "bad", "key": "bad", "message": raw}
+      } else {
+        . = map_values(array!(parsed)) -> |item| {
+          e = object(item) ?? {}
+          e.received_at = iso
+          {"dest": "events", "key": to_string(e.${GW_KEY_FIELD}) ?? "", "message": encode_json(e)}
+        }
+      }
+  split4:
+    type: remap
+    inputs: [app4]
+    drop_on_error: true
+    source: |
+      iso = format_timestamp!(now(), "%Y-%m-%dT%H:%M:%S%.3fZ")
+      raw = string!(.message)
+      parsed, err = parse_json(raw)
+      if err != null || !is_array(parsed) || length!(parsed) == 0 {
+        . = {"dest": "bad", "key": "bad", "message": raw}
+      } else {
+        . = map_values(array!(parsed)) -> |item| {
+          e = object(item) ?? {}
+          e.received_at = iso
+          {"dest": "events", "key": to_string(e.${GW_KEY_FIELD}) ?? "", "message": encode_json(e)}
+        }
+      }
+
+sinks:
+  kafka:
+    type: kafka
+    inputs: [split1, split2, split3, split4]
+    bootstrap_servers: "${GW_BROKERS}"
+    # topic 模板必须以固定文字开头（Vector 0.64 的校验），所以写成“前缀 + events/bad”
+    topic: "${GW_TOPIC_PREFIX}{{ dest }}"
+    key_field: key
+    encoding:
+      codec: raw_message
+    compression: "${GW_COMPRESSION}"
+    acknowledgements:
+      enabled: true
+    message_timeout_ms: 5000
+    sasl:
+      enabled: true
+      mechanism: SCRAM-SHA-512
+      username: "${GW_USER}"
+      password: "${GW_PASS}"
+    tls:
+      enabled: true
+    librdkafka_options:
+      "acks": "all"
+      "enable.idempotence": "true"
+      "linger.ms": "50"
+      "batch.num.messages": "10000"
+      "batch.size": "1048576"
+      "queue.buffering.max.messages": "1000000"
+      "queue.buffering.max.kbytes": "2097151"
+    buffer:
+      type: memory
+      max_events: 50000
+      when_full: block
+  prom:
+    type: prometheus_exporter
+    inputs: [internal]
+    address: "0.0.0.0:9598"

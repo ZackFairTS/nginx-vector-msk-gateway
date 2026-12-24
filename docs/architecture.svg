@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1346 772" width="1346" height="772" role="img" aria-label="nginx + Vector 埋点网关部署架构：手机 App 经 NLB 到 ECS Fargate 上的 nginx 和 Vector，再写入 MSK Express；MSK 确认后才逐层回 200">
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="#3b3b3b"/></marker>
+    <marker id="ag" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="#00916f"/></marker>
+    <marker id="ax" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="#9a9a9a"/></marker>
+    <style>
+      text{font-family:system-ui,-apple-system,"PingFang SC","Noto Sans CJK SC","Microsoft YaHei","Segoe UI",sans-serif;fill:#191919}
+      .h{font-size:20px;font-weight:700}
+      .t{font-size:14px;font-weight:700}
+      .b{font-size:12.5px}
+      .s{font-size:12px;fill:#5c5c5c}
+      .l{font-size:12px;paint-order:stroke;stroke:#fff;stroke-width:4px;stroke-linejoin:round}
+      .m{text-anchor:middle}
+      .go{stroke:#3b3b3b;stroke-width:1.8;fill:none;marker-end:url(#ah)}
+      .ack{stroke:#00916f;stroke-width:1.8;fill:none;stroke-dasharray:6 4;marker-end:url(#ag)}
+      .out{stroke:#9a9a9a;stroke-width:1.8;fill:none;marker-end:url(#ax)}
+    </style>
+  </defs>
+
+  <rect width="1346" height="772" fill="#ffffff"/>
+  <text class="h" x="30" y="40">nginx + Vector 埋点网关：部署架构</text>
+  <text class="s" x="30" y="64">黑色实线是数据往前走，绿色虚线是确认往回传。回了 200 的事件一定已经写进 MSK；没回 200 的由手机保留并重发。</text>
+
+  <!-- 手机 -->
+  <rect x="30" y="196" width="150" height="176" rx="10" fill="#f6f6f6" stroke="#c2c2c2"/>
+  <text class="t m" x="105" y="224">手机 App（SDK）</text>
+  <text class="s m" x="105" y="272">事件先存在本地</text>
+  <text class="s m" x="105" y="294">攒成一批，gzip 压缩</text>
+  <text class="s m" x="105" y="316">收到 200 才删除</text>
+  <text class="s m" x="105" y="338">503 / 超时就稍后重发</text>
+
+  <!-- AWS / VPC -->
+  <rect x="236" y="92" width="882" height="560" rx="14" fill="#fbfbfb" stroke="#c2c2c2"/>
+  <text class="t" x="254" y="118">AWS 区域 · 一个 VPC，3 个可用区</text>
+
+  <!-- NLB -->
+  <rect x="262" y="206" width="124" height="146" rx="10" fill="#ffffff" stroke="#257de0" stroke-width="1.5"/>
+  <text class="t m" x="324" y="232">NLB</text>
+  <text class="s m" x="324" y="302">跨 3 个可用区</text>
+  <text class="s m" x="324" y="321">有证书时 TLS 443</text>
+  <text class="s m" x="324" y="340">按连接分流量</text>
+
+  <!-- ECS -->
+  <rect x="436" y="132" width="384" height="392" rx="12" fill="#eef5fe" stroke="#257de0" stroke-width="1.5"/>
+  <text class="t" x="454" y="157">ECS Fargate 服务 · ARM64</text>
+  <text class="s" x="454" y="176">3–12 个任务，每个 4 vCPU / 8 GB，按 CPU 自动伸缩</text>
+  <rect x="466" y="204" width="348" height="316" rx="10" fill="#dfeafa" stroke="#9cc2f0"/>
+  <rect x="460" y="198" width="348" height="316" rx="10" fill="#e9f1fc" stroke="#9cc2f0"/>
+  <rect x="454" y="192" width="348" height="316" rx="10" fill="#ffffff" stroke="#257de0"/>
+  <text class="s" x="470" y="213">一个任务 = 两个容器</text>
+
+  <rect x="470" y="222" width="316" height="74" rx="8" fill="#ffffff" stroke="#257de0" stroke-width="1.5"/>
+  <text class="t" x="484" y="243">nginx</text><text class="s" x="540" y="243">端口 8080</text>
+  <text class="b" x="484" y="264">收请求，轮流转给 Vector 的 4 个入口</text>
+  <text class="b" x="484" y="284">Vector 报错时改回 503，手机才会重发</text>
+
+  <rect x="470" y="326" width="316" height="172" rx="8" fill="#ffffff" stroke="#257de0" stroke-width="1.5"/>
+  <text class="t" x="484" y="348">Vector</text><text class="s" x="548" y="348">4 条并行链路，事件只在内存里</text>
+  <g>
+    <rect x="484" y="360" width="66" height="44" rx="6" fill="#eef5fe" stroke="#9cc2f0"/><text class="s m" x="517" y="378">入口+拆分</text><text class="s m" x="517" y="395">:8081</text>
+    <rect x="558" y="360" width="66" height="44" rx="6" fill="#eef5fe" stroke="#9cc2f0"/><text class="s m" x="591" y="378">入口+拆分</text><text class="s m" x="591" y="395">:8082</text>
+    <rect x="632" y="360" width="66" height="44" rx="6" fill="#eef5fe" stroke="#9cc2f0"/><text class="s m" x="665" y="378">入口+拆分</text><text class="s m" x="665" y="395">:8083</text>
+    <rect x="706" y="360" width="66" height="44" rx="6" fill="#eef5fe" stroke="#9cc2f0"/><text class="s m" x="739" y="378">入口+拆分</text><text class="s m" x="739" y="395">:8084</text>
+  </g>
+  <rect x="484" y="422" width="288" height="64" rx="6" fill="#eef5fe" stroke="#9cc2f0"/>
+  <text class="b" x="496" y="444" font-weight="700">写 Kafka</text>
+  <text class="s" x="496" y="463">内存缓冲 5 万条 · acks=all · 幂等</text>
+  <text class="s" x="496" y="479">lz4 或 zstd 压缩 · 5 秒没确认算失败</text>
+  <path class="go" d="M628 296V324"/>
+  <path class="go" d="M628 404V420"/>
+
+  <!-- MSK -->
+  <rect x="910" y="170" width="188" height="330" rx="12" fill="#fef3ec" stroke="#f47230" stroke-width="1.5"/>
+  <text class="t" x="926" y="196">MSK Express</text>
+  <text class="s" x="926" y="215">3 台 broker，每个可用区一台</text>
+  <rect x="926" y="230" width="156" height="86" rx="8" fill="#ffffff" stroke="#f47230"/>
+  <text class="b" x="938" y="252" font-weight="700">&lt;前缀&gt;events</text>
+  <text class="s" x="938" y="272">正常事件</text>
+  <text class="s" x="938" y="290">24 分区 · 3 副本</text>
+  <text class="s" x="938" y="307">保留 72 小时</text>
+  <rect x="926" y="328" width="156" height="60" rx="8" fill="#ffffff" stroke="#f47230"/>
+  <text class="b" x="938" y="350" font-weight="700">&lt;前缀&gt;bad</text>
+  <text class="s" x="938" y="370">解析不了的请求体</text>
+  <text class="s" x="926" y="484">网关 SCRAM，消费者 IAM</text>
+
+  <!-- 下游 -->
+  <rect x="1156" y="218" width="160" height="124" rx="10" fill="#ffffff" stroke="#9a9a9a" stroke-dasharray="5 4"/>
+  <text class="t m" x="1236" y="244">下游消费</text>
+  <text class="s m" x="1236" y="264">不在部署包内</text>
+  <text class="s m" x="1236" y="292">例如 EMR Serverless</text>
+  <text class="s m" x="1236" y="310">定时写入 S3 Tables</text>
+  <text class="s m" x="1236" y="328">IAM 认证，端口 9098</text>
+  <path class="out" d="M1082 273H1154"/>
+
+  <!-- 数据往前 -->
+  <path class="go" d="M180 252H260"/>
+  <text class="l m" x="220" y="226">① HTTPS</text>
+  <text class="l m" x="220" y="242">POST /track</text>
+  <path class="go" d="M386 252H468"/>
+  <text class="l m" x="428" y="242">② :8080</text>
+  <text class="l" x="640" y="315">③</text>
+  <path class="go" d="M772 444H908"/>
+  <text class="l m" x="846" y="418">④ SCRAM + TLS</text>
+  <text class="l m" x="846" y="434">端口 9096</text>
+
+  <!-- 确认往回 -->
+  <path class="ack" d="M908 468H774"/>
+  <text class="l m" x="846" y="488">⑤ MSK 确认</text>
+  <text class="l m" x="846" y="504">acks=all</text>
+  <path class="ack" d="M468 280H388"/>
+  <text class="l m" x="428" y="300">200 / 503</text>
+  <path class="ack" d="M260 280H182"/>
+  <text class="l m" x="220" y="300">200 / 503</text>
+
+  <!-- 配套资源 -->
+  <text class="s" x="262" y="556">部署包同时创建的配套资源</text>
+  <g>
+    <rect x="262" y="566" width="140" height="64" rx="8" fill="#ffffff" stroke="#c2c2c2"/><text class="b" x="274" y="590" font-weight="700">ECR</text><text class="s" x="274" y="612">nginx、Vector 镜像</text>
+    <rect x="414" y="566" width="156" height="64" rx="8" fill="#ffffff" stroke="#c2c2c2"/><text class="b" x="426" y="590" font-weight="700">Secrets Manager</text><text class="s" x="426" y="612">SCRAM 密码，KMS 加密</text>
+    <rect x="582" y="566" width="140" height="64" rx="8" fill="#ffffff" stroke="#c2c2c2"/><text class="b" x="594" y="590" font-weight="700">CloudWatch</text><text class="s" x="594" y="612">日志和容器指标</text>
+    <rect x="734" y="566" width="154" height="64" rx="8" fill="#ffffff" stroke="#c2c2c2"/><text class="b" x="746" y="590" font-weight="700">Auto Scaling</text><text class="s" x="746" y="612">按 CPU 使用率增减任务</text>
+    <rect x="900" y="566" width="160" height="64" rx="8" fill="#ffffff" stroke="#c2c2c2"/><text class="b" x="912" y="590" font-weight="700">CloudFormation</text><text class="s" x="912" y="612">两个栈：msk、gateway</text>
+  </g>
+
+  <!-- 步骤说明 -->
+  <text class="t" x="30" y="686">一次上报怎么走</text>
+  <text class="b" x="30" y="710">① 手机把一批事件压缩后发到 /track　② NLB 把连接分给某个任务里的 nginx　③ nginx 转给 Vector，Vector 把数组拆成单条事件、加上接收时间</text>
+  <text class="b" x="30" y="732">④ Vector 写入 MSK　⑤ MSK 确认写入（acks=all）后，网关才回 200。任何一步失败或 5 秒内没确认，手机收到 503，保留数据稍后重发</text>
+  <text class="s" x="30" y="756">MSK 整体不可用时网关全部回 503，网关自己不保存数据。</text>
+</svg>

@@ -1,0 +1,225 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Event gateway - nginx + Vector on ECS Fargate (ARM64) behind an NLB
+
+Parameters:
+  Name: {Type: String}
+  VpcId: {Type: "AWS::EC2::VPC::Id"}
+  GatewaySubnetIds: {Type: "List<AWS::EC2::Subnet::Id>", Description: "Private subnets for gateway tasks (need a route to ECR, CloudWatch Logs and Secrets Manager)"}
+  NlbSubnetIds: {Type: "List<AWS::EC2::Subnet::Id>", Description: "Subnets for the NLB; use public subnets when internet-facing"}
+  NlbScheme: {Type: String, Default: internal, AllowedValues: [internal, internet-facing]}
+  ClientCidr: {Type: String, Default: 10.0.0.0/8, Description: "Source CIDR allowed to reach the NLB"}
+  CertificateArn: {Type: String, Default: "", Description: "ACM certificate. With it the listener is TLS 443; without it TCP 80 (testing only)"}
+  NginxImage: {Type: String}
+  VectorImage: {Type: String}
+  BootstrapServers: {Type: String, Description: "MSK SASL/SCRAM bootstrap string (port 9096)"}
+  ScramSecretArn: {Type: String}
+  SecretKeyArn: {Type: String}
+  BrokerSecurityGroupId: {Type: "AWS::EC2::SecurityGroup::Id"}
+  TopicPrefix: {Type: String, Default: ga4-}
+  KeyField: {Type: String, Default: user_pseudo_id, Description: "Event field used as the Kafka message key"}
+  Compression: {Type: String, Default: lz4, AllowedValues: [lz4, zstd]}
+  TaskCpu: {Type: Number, Default: 4096, Description: "The bundled Vector config is tuned for 4 vCPU tasks"}
+  TaskMemory: {Type: Number, Default: 8192}
+  MinTasks: {Type: Number, Default: 3}
+  MaxTasks: {Type: Number, Default: 12}
+  CpuTargetPercent: {Type: Number, Default: 55, Description: "Target CPU utilization for auto scaling"}
+  LogRetentionDays: {Type: Number, Default: 14}
+
+Conditions:
+  HasCertificate: !Not [!Equals [!Ref CertificateArn, ""]]
+
+Resources:
+  EcsCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Ref Name
+      ClusterSettings: [{Name: containerInsights, Value: enabled}]
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/ecs/${Name}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+      Policies:
+        - PolicyName: scram-secret
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Effect: Allow, Action: "secretsmanager:GetSecretValue", Resource: !Ref ScramSecretArn}
+              - {Effect: Allow, Action: "kms:Decrypt", Resource: !Ref SecretKeyArn}
+
+  NlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "${Name} NLB"
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: !If [HasCertificate, 443, 80]
+          ToPort: !If [HasCertificate, 443, 80]
+          CidrIp: !Ref ClientCidr
+      Tags: [{Key: Name, Value: !Sub "${Name}-nlb"}]
+
+  GatewaySecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "${Name} gateway tasks"
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, SourceSecurityGroupId: !Ref NlbSecurityGroup}
+      Tags: [{Key: Name, Value: !Sub "${Name}-gateway"}]
+
+  BrokerIngressFromGateway:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref BrokerSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 9096
+      ToPort: 9096
+      SourceSecurityGroupId: !Ref GatewaySecurityGroup
+      Description: gateway to MSK (SASL/SCRAM)
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Ref Name
+      Type: network
+      Scheme: !Ref NlbScheme
+      Subnets: !Ref NlbSubnetIds
+      SecurityGroups: [!Ref NlbSecurityGroup]
+      LoadBalancerAttributes:
+        - {Key: load_balancing.cross_zone.enabled, Value: "true"}
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Ref Name
+      VpcId: !Ref VpcId
+      Protocol: TCP
+      Port: 8080
+      TargetType: ip
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: "30"}
+        - {Key: deregistration_delay.connection_termination.enabled, Value: "true"}
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: !If [HasCertificate, 443, 80]
+      Protocol: !If [HasCertificate, TLS, TCP]
+      Certificates: !If [HasCertificate, [{CertificateArn: !Ref CertificateArn}], !Ref "AWS::NoValue"]
+      SslPolicy: !If [HasCertificate, ELBSecurityPolicy-TLS13-1-2-2021-06, !Ref "AWS::NoValue"]
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref TargetGroup}
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${Name}-gateway"
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      RuntimePlatform: {CpuArchitecture: ARM64, OperatingSystemFamily: LINUX}
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: nginx
+          Image: !Ref NginxImage
+          Essential: true
+          StopTimeout: 30
+          PortMappings: [{ContainerPort: 8080, Protocol: tcp}]
+          Ulimits: [{Name: nofile, SoftLimit: 1048576, HardLimit: 1048576}]
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref "AWS::Region", awslogs-stream-prefix: nginx}
+        - Name: vector
+          Image: !Ref VectorImage
+          Essential: true
+          StopTimeout: 30
+          Ulimits: [{Name: nofile, SoftLimit: 1048576, HardLimit: 1048576}]
+          Environment:
+            - {Name: GW_BROKERS, Value: !Ref BootstrapServers}
+            - {Name: GW_COMPRESSION, Value: !Ref Compression}
+            - {Name: GW_TOPIC_PREFIX, Value: !Ref TopicPrefix}
+            - {Name: GW_KEY_FIELD, Value: !Ref KeyField}
+            # Vector 0.64 needs this to allow ${ENV} interpolation in the config file
+            - {Name: VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION, Value: "true"}
+          Secrets:
+            - {Name: GW_USER, ValueFrom: !Sub "${ScramSecretArn}:username::"}
+            - {Name: GW_PASS, ValueFrom: !Sub "${ScramSecretArn}:password::"}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref "AWS::Region", awslogs-stream-prefix: vector}
+
+  # DesiredCount is left out on purpose: a stack update must not reset the task count that auto scaling
+  # has reached. On first deployment the service starts with 1 task and Application Auto Scaling raises
+  # it to MinTasks once the scalable target is registered; deploy.sh checks this as a fallback.
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: [Listener, BrokerIngressFromGateway]
+    Properties:
+      ServiceName: gateway
+      Cluster: !Ref EcsCluster
+      TaskDefinition: !Ref TaskDefinition
+      LaunchType: FARGATE
+      PlatformVersion: LATEST
+      HealthCheckGracePeriodSeconds: 30
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref GatewaySubnetIds
+          SecurityGroups: [!Ref GatewaySecurityGroup]
+          AssignPublicIp: DISABLED
+      LoadBalancers:
+        - {ContainerName: nginx, ContainerPort: 8080, TargetGroupArn: !Ref TargetGroup}
+
+  ScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub "service/${EcsCluster}/${Service.Name}"
+      MinCapacity: !Ref MinTasks
+      MaxCapacity: !Ref MaxTasks
+
+  CpuScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${Name}-cpu"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification: {PredefinedMetricType: ECSServiceAverageCPUUtilization}
+        TargetValue: !Ref CpuTargetPercent
+        ScaleOutCooldown: 60
+        ScaleInCooldown: 300
+
+Outputs:
+  Endpoint:
+    Value: !Sub
+      - "${Scheme}://${LoadBalancer.DNSName}/track"
+      - Scheme: !If [HasCertificate, https, http]
+  NlbDnsName: {Value: !GetAtt LoadBalancer.DNSName}
+  EcsCluster: {Value: !Ref EcsCluster}
+  LogGroup: {Value: !Ref LogGroup}
