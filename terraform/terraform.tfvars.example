@@ -1,0 +1,32 @@
+# 复制成 terraform.tfvars 再改。变量和 ../config.env.example 一一对应，没写的用默认值（见 variables.tf）。
+
+name   = "event-gateway" # 资源名前缀（小写字母、数字、连字符，不超过 24 个字符）
+region = "ap-northeast-1"
+
+# ---- 网络（都要在同一个 VPC 里）
+vpc_id             = ""
+broker_subnet_ids  = ["", "", ""] # 3 个不同可用区的私有子网
+gateway_subnet_ids = ["", "", ""] # 网关任务用的私有子网（要能访问 ECR / CloudWatch Logs / Secrets Manager：NAT 或 VPC 终端节点）
+nlb_subnet_ids     = ["", "", ""] # NLB 用的子网：对内用私有子网，对公网用公有子网
+nlb_scheme         = "internal"   # internal | internet-facing
+client_cidr        = "10.0.0.0/8" # 允许访问 NLB 的来源网段；对公网时填 0.0.0.0/0
+certificate_arn    = ""           # ACM 证书 ARN。填了监听 TLS 443；留空监听 TCP 80（只适合内网测试）
+
+# ---- MSK
+broker_instance_type = "express.m8g.xlarge"
+topic_prefix         = "ga4-" # 会建 <前缀>events 和 <前缀>bad
+partitions           = 24
+retention_hours      = 72
+
+# ---- 网关
+min_tasks = 3
+max_tasks = 12
+
+# ---- 告警
+alarm_email               = ""   # 可选。填了会订阅两个通知主题，对方要点邮件里的确认链接
+alarm_broker_ingress_mbps = 25   # 默认是 express.m8g.xlarge 配额 31.2 MB/秒的 80%；换规格要跟着改
+alarm_no_data             = true # 还没接流量的环境可以先设成 false
+
+# ---- 接入已有的 Prometheus / Grafana（可选）
+# prom_source         = "10.0.0.10/32" # Prometheus 服务器的 IP（CIDR）或安全组 ID
+# msk_open_monitoring = true           # 让 broker 也暴露 Prometheus 指标。集群建好之后再打开

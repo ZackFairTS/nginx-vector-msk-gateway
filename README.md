@@ -2,6 +2,8 @@
 
 把手机 App 上报的埋点事件收下来，写进 MSK。一条命令建 MSK，一条命令建网关，一条命令建告警；已有 Prometheus / Grafana 的，再用一条命令接进去。
 
+有两种部署方式，建出来的东西一样，二选一：`deploy.sh` + CloudFormation（下面讲的），或者 Terraform（见 [terraform/README.md](terraform/README.md)）。
+
 ![部署架构：手机 App → NLB → ECS Fargate（nginx + Vector）→ MSK Express](docs/architecture.png)
 
 图里的三段对应三样东西：
@@ -34,9 +36,10 @@
 | `cfn/gateway.yaml` | NLB、ECS 集群和服务、安全组、日志组、按 CPU 自动伸缩 |
 | `cfn/alarms.yaml` | 16 条 CloudWatch 告警、两个 SNS 通知主题、ECS 部署失败的事件通知 |
 | `cfn/monitoring.yaml` | 给已有的 Prometheus 放行抓取端口 |
-| `monitoring/` | 接入 Prometheus / Alertmanager / Grafana 用的模板：抓取配置、告警规则（带单元测试）、SNS 路由、大盘 |
+| `terraform/` | 上面这些的 Terraform 版：同样的资源、同样的参数，一次 `terraform apply` 建好。说明见 [terraform/README.md](terraform/README.md) |
+| `monitoring/` | 接入 Prometheus / Alertmanager / Grafana 用的模板：抓取配置、告警规则（带单元测试）、SNS 路由、大盘。两种部署方式共用 |
 | `docs/monitoring.md` | 告警和监控的细节：每条告警什么时候响、实测多久、先看什么 |
-| `gateway/` | 两个镜像的内容：`nginx.conf`、`vector.yaml` 和各自的 Dockerfile |
+| `gateway/` | 两个镜像的内容：`nginx.conf`、`vector.yaml` 和各自的 Dockerfile。两种部署方式共用 |
 | `tools/smoke.sh` | 部署后发几个测试请求 |
 | `tools/prom-file-sd.sh` | Prometheus 低于 3.8 时，用它代替 ECS 发现 |
 | `docs/architecture.svg` / `.png` | 架构图（源文件和导出的图片） |
@@ -155,6 +158,7 @@ Content-Encoding: gzip        （可选，建议开）
 - **MSK 整体不可用时全部回 503**，数据留在客户端等重发。网关侧没有兜底存储，这是这个模式的设计。
 - **长连接客户端会让任务之间负载不均**：NLB 按连接分流量。少量客户端各自保持长连接、连接又被大量复用时（比如服务端转发），新起的任务拿不到流量，重连风暴后流量可能压在某一个任务上。手机直连（每次上报一条短连接）没有这个问题。
 - **健康检查只看 nginx**：Vector 进程退出时任务会被替换；Vector 卡住但没退出的情况，健康检查发现不了。接了 Prometheus 时 `GatewayTaskNotResponding` 会告警，但不会自动替换任务。
+- **发布一个 Vector 起不来的版本，回滚前会有少量 503**：ECS 会自动回滚，旧任务一直在服务。但新任务里的 nginx 会先通过健康检查、接到几秒流量。2026-12-24 实测，回滚前的 7 分钟里约 1% 的请求回了 503（原因同上一条）。镜像拉不到的那种失败没有这个问题。
 - **自动伸缩的参数是默认值，没有压测过**。
 - **滚动发布只在很小的流量下验证过**：每秒约 3 个短连接请求，发布全程 838 个请求全部回 200。带真实流量时的错误率没有测。
 - **数组里不是对象的元素会被写成空事件**：请求体是合法的 JSON 数组，但某个元素不是对象（比如一个字符串）时，这个元素会变成只有 `received_at` 的一条事件进 `<前缀>events`，原内容丢失。整个请求体不是数组时才进 `<前缀>bad`。
@@ -204,6 +208,8 @@ Content-Encoding: gzip        （可选，建议开）
 | 建集群时就打开 Open Monitoring | **失败**：SCRAM 账号关联 22 分钟没完成，栈回滚。部署脚本已改成建好之后才打开 |
 
 这一轮里 Prometheus 和 Alertmanager 一共往两个 SNS 主题发了 18 条通知，都收到了。
+
+2026-12-24 第四次部署用的是 Terraform 版（`terraform/`），同样走了一遍部署、滚动发布、发布失败回滚、接入 Prometheus、删除。记录在 [terraform/README.md](terraform/README.md)。
 
 ## 删除
 

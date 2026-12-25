@@ -3,3 +3,11 @@ config.env
 !config.env.example
 .DS_Store
 .work/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
