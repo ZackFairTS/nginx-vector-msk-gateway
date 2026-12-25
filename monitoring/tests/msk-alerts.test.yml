@@ -58,3 +58,27 @@ tests:
             exp_annotations:
               summary: "demo：broker-3 的写入流量 28.61MiB/秒，接近写入配额"
               action: "换 zstd 压缩（写入字节数约为 lz4 的 36%），或换更大的 broker 规格"
+
+  # broker 的 CPU（每个核一条序列，这里各放一个核）：broker-1 只忙 5%（刚开始抓的几分钟也不能算高），broker-2 忙 75%
+  - interval: 30s
+    input_series:
+      - series: 'node_cpu_seconds_total{cluster="demo",mode="idle",cpu="0",instance="broker-1"}'
+        values: '0+28.5x40'
+      - series: 'node_cpu_seconds_total{cluster="demo",mode="user",cpu="0",instance="broker-1"}'
+        values: '0+1.5x40'
+      - series: 'node_cpu_seconds_total{cluster="demo",mode="idle",cpu="0",instance="broker-2"}'
+        values: '0+7.5x40'
+      - series: 'node_cpu_seconds_total{cluster="demo",mode="user",cpu="0",instance="broker-2"}'
+        values: '0+22.5x40'
+    promql_expr_test:
+      - expr: ALERTS{alertname="MskBrokerCpuHigh", instance="broker-1"}
+        eval_time: 1m
+        exp_samples: []
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: MskBrokerCpuHigh
+        exp_alerts:
+          - exp_labels: {service: event-gateway, cluster: demo, severity: warning, instance: broker-2}
+            exp_annotations:
+              summary: "demo：broker-2 的 CPU 使用率 75%"
+              action: "MSK 建议 broker 的 CPU 保持在 60% 以下。换更大的规格"

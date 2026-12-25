@@ -46,8 +46,9 @@ groups:
           summary: "__NAME__：{{ $labels.instance }} 的写入流量 {{ $value | humanize1024 }}B/秒，接近写入配额"
           action: "换 zstd 压缩（写入字节数约为 lz4 的 36%），或换更大的 broker 规格"
 
+      # 用“忙 ÷ 总量”，不用“1 - 空闲”：刚开始抓时窗口没填满，空闲会被低估，算出来的 CPU 偏高
       - alert: MskBrokerCpuHigh
-        expr: 1 - avg by (instance) (rate(node_cpu_seconds_total{cluster="__NAME__", mode="idle"}[5m])) > 0.6
+        expr: sum by (instance) (rate(node_cpu_seconds_total{cluster="__NAME__", mode!="idle"}[5m])) / sum by (instance) (rate(node_cpu_seconds_total{cluster="__NAME__"}[5m])) > 0.6
         for: 10m
         labels: { service: event-gateway, cluster: __NAME__, severity: warning }
         annotations:

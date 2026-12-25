@@ -903,7 +903,7 @@
       "uid": "${datasource}"
      },
      "refId": "A",
-     "expr": "1 - avg by (instance) (rate(node_cpu_seconds_total{cluster=\"$cluster\",job=~\"msk-.*\",mode=\"idle\"}[1m]))",
+     "expr": "sum by (instance) (rate(node_cpu_seconds_total{cluster=\"$cluster\",job=~\"msk-.*\",mode!=\"idle\"}[1m])) / sum by (instance) (rate(node_cpu_seconds_total{cluster=\"$cluster\",job=~\"msk-.*\"}[1m]))",
      "legendFormat": "{{instance}}"
     }
    ],
