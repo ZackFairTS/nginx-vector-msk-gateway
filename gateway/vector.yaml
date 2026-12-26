@@ -6,6 +6,12 @@
 # 环境变量: GW_BROKERS GW_USER GW_PASS GW_COMPRESSION(lz4|zstd) GW_TOPIC_PREFIX GW_KEY_FIELD
 data_dir: /var/lib/vector
 
+# 健康检查接口，只监听本机。nginx 的 /health 转到这里：Vector 正常时回 200，没起来或正在退出时不回 200，
+# NLB 就不会把流量分给这个任务。它不看 MSK 通不通（MSK 出问题时任务不该被判成不健康）。
+api:
+  enabled: true
+  address: "127.0.0.1:8686"
+
 sources:
   app1:
     type: http_server

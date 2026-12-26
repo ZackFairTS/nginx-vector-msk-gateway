@@ -122,7 +122,7 @@ Prometheus 用另一个角色去查 ECS 时（比如跨账号），在 `promethe
 | `GatewayNoTaskScraped` | 一个能抓到的网关任务都没有，持续 1 分钟（任务全挂、发现权限或网络有问题时都会触发） | critical | 1 分 27 秒（封掉指标端口） |
 | `GatewayNoTraffic` | 任务都在，但 1 分钟内没有收到任何请求，持续 2 分钟（问题在网关之前：域名、证书、NLB） | critical | 3 分 2 秒（客户端停发） |
 | `GatewayTasksBelowMin` | 能抓到的任务少于 `MIN_TASKS`，持续 3 分钟 | critical | 3 分 53 秒（持续停任务） |
-| `GatewayTaskNotResponding` | ECS 里任务在运行，但它的指标抓不到，持续 2 分钟（Vector 卡住。NLB 的健康检查只看 nginx，发现不了这种情况） | warning | 2 分 27 秒（封掉指标端口） |
+| `GatewayTaskNotResponding` | ECS 里任务在运行，但它的指标抓不到，持续 2 分钟（Vector 卡住。NLB 的健康检查只能确认 Vector 进程在应答，发现不了这种情况） | warning | 2 分 27 秒（封掉指标端口） |
 | `GatewayLatencyHigh` | 成功请求的 P99 耗时超过 1 秒，持续 5 分钟 | warning | 没有触发到 firing |
 | `GatewaySendBufferFilling` | 某个任务等着写 Kafka 的缓冲用了 80% 以上，持续 2 分钟 | warning | 没有触发过 |
 | `GatewayLoadUneven` | 最忙的任务收到的请求是平均值的 2 倍以上，持续 10 分钟 | warning | 没有触发到 firing |
